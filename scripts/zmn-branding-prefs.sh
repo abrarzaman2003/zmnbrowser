@@ -12,7 +12,7 @@
 set -euo pipefail
 
 repo=${ZMN_REPO:-abrarzaman2003/zmnbrowser}
-releases="https://github.com/$repo/releases/latest"
+releases="${ZMN_RELEASES_URL:-https://github.com/$repo/releases/latest}"
 changed=0
 for file in engine/browser/branding/*/pref/firefox-branding.js; do
   [ -f "$file" ] || continue
