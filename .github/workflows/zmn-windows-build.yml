@@ -1,0 +1,332 @@
+# Builds a Windows x86_64 installer of this fork by cross-compiling on Linux,
+# on a free GitHub runner or on a self-hosted one (Ubuntu under WSL2).
+#
+# Only runs when the owner starts it by hand, never on pull requests or tags
+# ("zmn-*" tags start the Mac build).
+name: ZMN Windows build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish a GitHub pre-release with the installer and zip"
+        type: boolean
+        default: true
+      runner:
+        description: "Runner label (ubuntu-latest, or self-hosted for your own PC)"
+        type: string
+        default: ubuntu-latest
+      jobs:
+        description: "Parallel build jobs (empty: automatic on GitHub, 6 on self-hosted)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zmn-windows-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows x86_64 installer
+    if: github.repository == 'abrarzaman2003/zmnbrowser'
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    # GitHub-hosted jobs stop at 6 hours; your own PC may take longer.
+    timeout-minutes: ${{ inputs.runner == 'self-hosted' && 720 || 355 }}
+    env:
+      SURFER_COMPAT: x86_64
+      SURFER_PLATFORM: win32
+      ZEN_RELEASE_BRANCH: release
+      ZEN_CROSS_COMPILING: 1
+      ZEN_GA_DISABLE_PGO: 1
+      ZEN_DISABLE_LTO: 1
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      # Windows has no in-app updates yet. This file lists none, so installed
+      # builds never see the Mac update.xml or official Zen's updates.
+      ZMN_UPDATE_URL: https://raw.githubusercontent.com/${{ github.repository }}/dev/build/windows/update.xml
+      # The Mac app is always the "latest" release, so link to the full list.
+      ZMN_RELEASES_URL: https://github.com/${{ github.repository }}/releases
+      # Ubuntu packages the build needs. A self-hosted runner needs them (and
+      # gh) installed once up front: this workflow never uses sudo there.
+      ZMN_APT_PACKAGES: >-
+        build-essential ca-certificates cabextract curl dos2unix gcc-multilib
+        git lld llvm m4 msitools nasm openssl perl pkg-config python3
+        python3-dev python3-pip python3-venv rsync tar unzip xz-utils yasm zip
+        zstd
+
+    steps:
+      - name: Free disk space
+        if: runner.environment == 'github-hosted'
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+
+      - name: Install system packages
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y $ZMN_APT_PACKAGES
+
+      - name: Check system packages
+        if: runner.environment != 'github-hosted'
+        run: |
+          missing=""
+          for package in $ZMN_APT_PACKAGES gh; do
+            dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q "ok installed" || missing="$missing $package"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Run this once on the runner: sudo apt-get update && sudo apt-get install -y$missing"
+            exit 1
+          fi
+
+      - name: Set up the build environment
+        env:
+          JOBS: ${{ inputs.jobs }}
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          if [ "$RUNNER_KIND" = "github-hosted" ]; then
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          else
+            # 12 jobs ran out of memory with the 16 GB WSL had.
+            JOBS="${JOBS:-6}"
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+            echo "SCCACHE_DIR=$HOME/.cache/zmn-sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=20G" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$JOBS" ] && ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::jobs must be a whole number, got '$JOBS'"
+            exit 1
+          fi
+          echo "BUILD_JOBS=$JOBS" >> "$GITHUB_ENV"
+          # Keep git settings and wine's files out of the home folder.
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+          echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
+
+      # Also removes everything a previous run left in the workspace.
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: ".nvmrc"
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+
+      - name: Setup Rust
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          fi
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+        with:
+          disable_annotations: true
+
+      - name: Expose actions cache variables
+        if: runner.environment == 'github-hosted'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env['ACTIONS_CACHE_URL'] || '')
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env['ACTIONS_RESULTS_URL'] || '')
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env['ACTIONS_RUNTIME_TOKEN'] || '')
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Read version
+        id: version
+        run: |
+          base=$(node -p "require('./surfer.json').brands.release.release.displayVersion")
+          # Must not start with "zmn-": those tags are the Mac releases.
+          tag="windows-${base}-b${GITHUB_RUN_NUMBER}"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building $base as $tag from $(git rev-parse --short HEAD)"
+
+      # Windows registers programs by exe name ("App Paths" and "Open with"),
+      # so zen.exe would take over official Zen's entries. The Mac app keeps
+      # its binary name.
+      - name: Name the program zmn.exe
+        run: |
+          sed -i 's/"binaryName": "zen"/"binaryName": "zmn"/' surfer.json
+          grep -n '"binaryName": "zmn"' surfer.json
+
+      - name: Load Surfer CI setup
+        run: npm run surfer -- ci --brand release --display-version ${{ steps.version.outputs.base }}
+
+      - name: Download Firefox source
+        run: npm run download
+
+      # Kept in ~/win-cross on a self-hosted runner and fetched again only
+      # when Firefox changes its Visual Studio version.
+      - name: Fetch wine and the Visual Studio files
+        run: |
+          set -e
+          cross="$HOME/win-cross"
+          wanted=$(sha256sum engine/build/vs/vs2026.yaml | cut -d' ' -f1)
+          if [ "$(cat "$cross/.zmn-ready" 2>/dev/null)" = "$wanted" ]; then
+            echo "Using the files already in $cross"
+            exit 0
+          fi
+          mkdir -p "$cross"
+          rm -rf "$cross/.zmn-ready" "$cross/wine" "$cross/vs2026"
+          curl -fL --retry 5 -o "$RUNNER_TEMP/wine.tar.zst" \
+            "https://firefox-ci-tc.services.mozilla.com/api/index/v1/task/gecko.cache.level-3.toolchains.v3.linux64-wine.latest/artifacts/public/build/wine.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/wine.tar.zst" -C "$cross"
+          rm "$RUNNER_TEMP/wine.tar.zst"
+          (cd engine && ./mach python --virtualenv build taskcluster/scripts/misc/get_vs.py build/vs/vs2026.yaml "$cross/vs2026")
+          test -x "$cross/wine/bin/wine"
+          test -d "$cross/vs2026/VC"
+          echo "$wanted" > "$cross/.zmn-ready"
+
+      - name: Fetch site search dump
+        run: sh scripts/fetch-site-search-dump.sh
+
+      - name: Set the update signing key
+        # The repo ships official Zen's public MAR key. Replacing it means
+        # this build can never accept an official Zen update file. Without the
+        # ZMN certificate it gets a throwaway one whose key is never saved.
+        env:
+          MAR_CERT: ${{ secrets.ZMN_MAR_CERT_PEM_BASE64 }}
+        run: |
+          set -eo pipefail
+          rm -f build/signing/public_key.der
+          if [ -n "$MAR_CERT" ]; then
+            echo "Using the ZMN update signing key"
+            echo "$MAR_CERT" | base64 --decode | openssl x509 -outform DER -out build/signing/public_key.der
+          else
+            echo "No ZMN_MAR_CERT_PEM_BASE64 secret, using a throwaway key"
+            openssl req -x509 -newkey rsa:4096 -nodes -keyout /dev/null -days 3650 \
+              -subj "/CN=ZMN throwaway" -outform DER -out build/signing/public_key.der
+          fi
+          openssl x509 -in build/signing/public_key.der -inform DER -noout -subject
+
+      - name: Import patches
+        run: npm run import -- --verbose
+
+      - name: Point update and release-notes links at ZMN
+        run: bash scripts/zmn-branding-prefs.sh
+
+      # Surfer sets this to Zen's update server on import, and it is compiled
+      # into the app (see zmn-macos-build.yml).
+      - name: Build the ZMN update URL into the app
+        run: |
+          set -ex
+          ini=engine/build/application.ini.in
+          grep -n "^URL=.*update.xml" "$ini"
+          sed -i "s#^URL=.*update.xml#URL=${ZMN_UPDATE_URL}#" "$ini"
+          grep -nF "URL=${ZMN_UPDATE_URL}" "$ini"
+
+      # Not "npm run bootstrap": that uses sudo and edits the shell profile. An
+      # error only warns, as there: the next step stops if clang is missing.
+      - name: Bootstrap
+        working-directory: engine
+        run: |
+          ./mach --no-interactive bootstrap --application-choice browser --no-system-changes --no-agentic-tools \
+            || echo "::warning::mach bootstrap reported an error"
+
+      # Surfer adds ./mozconfig (not tracked by git) to configs/*/mozconfig.
+      - name: Write the extra build settings
+        run: |
+          set -e
+          version=$(cat build/windows/.windows-rs-version)
+          curl -fsSL --retry 5 "https://static.crates.io/crates/windows/windows-$version.crate" | tar xz -C engine
+          test -f "engine/windows-$version/Cargo.toml"
+          clang_lib=$(cd "$HOME"/.mozbuild/clang/lib/clang/*/lib/windows && pwd)
+          {
+            echo "export LIB=\"$clang_lib\""
+            echo "export MOZ_WINDOWS_RS_DIR=\"$PWD/engine/windows-$version\""
+            # configs/common/mozconfig only turns sccache on for GitHub's cache.
+            if [ "$SCCACHE_GHA_ENABLED" != "true" ]; then
+              echo "ac_add_options --with-ccache=sccache"
+              echo "mk_add_options 'export RUSTC_WRAPPER=sccache'"
+              echo "mk_add_options 'export CCACHE_CPP2=yes'"
+            fi
+          } > mozconfig
+          cat mozconfig
+
+      - name: Build language packs
+        # The script changes global git settings and deletes ~/tools and
+        # ~/.git-cinnabar, so give it an empty home folder.
+        run: |
+          mkdir -p "$RUNNER_TEMP/home"
+          HOME="$RUNNER_TEMP/home" sh scripts/download-language-packs.sh
+
+      # The parts of release-build.sh this build needs, without its sudo calls
+      # and with a job limit.
+      - name: Build
+        env:
+          ZEN_RELEASE: 1
+        run: |
+          set -e
+          dos2unix configs/windows/mozconfig
+          bash scripts/mar_sign.sh -i
+          ulimit -n 4096
+          npm run build -- ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
+
+      - name: Package
+        env:
+          ZEN_RELEASE: 1
+        run: |
+          set -e
+          npm run package
+          ls -lh dist
+          mv dist/zmn.installer.exe zmn-windows-x86_64-installer.exe
+          mv dist/zmn-*.en-US.win64.zip zmn-windows-x86_64.zip
+
+      - name: Upload installer and zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: zmn-windows-x86_64
+          path: |
+            zmn-windows-x86_64-installer.exe
+            zmn-windows-x86_64.zip
+          retention-days: 7
+
+      - name: Check the packaged app
+        run: |
+          set -ex
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage"
+          unzip -q zmn-windows-x86_64.zip -d "$stage"
+          app=$(dirname "$(find "$stage" -name zmn.exe | head -1)")
+          test -f "$app/zmn.exe"
+          grep -x "Profile=ZMN" "$app/application.ini"
+          grep -x "RemotingName=zmn" "$app/application.ini"
+          test ! -e "$app/maintenanceservice.exe"
+          # The URL the app really uses is compiled into the executable.
+          if ! LC_ALL=C grep -aqF "${ZMN_UPDATE_URL}" "$app/zmn.exe" "$app/xul.dll"; then
+            echo "::error::The app's built-in update URL is not ${ZMN_UPDATE_URL}"
+            exit 1
+          fi
+
+      - name: Publish pre-release
+        # Always a pre-release: installed Mac apps read update.xml from the
+        # latest release, and a Windows build must never take that spot.
+        if: inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            zmn-windows-x86_64-installer.exe zmn-windows-x86_64.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease --latest=false \
+            --title "$TAG" \
+            --notes "Windows x86_64 build of ${GITHUB_SHA::7} from \`${GITHUB_REF_NAME}\`. Built without PGO and LTO, and not code-signed: in SmartScreen choose More info > Run anyway. It does not update itself: install a newer build over it, your profile is kept."
